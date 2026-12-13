@@ -1,564 +1,719 @@
-# Live Ticket Sale — System Design
+# Flash Sale Ticket Booking System: High-Level Design
 
-**Submission deadline: December 14, 7:00 PM**
+Design goal: sell 10,000 tickets in three seconds without overselling or charging a buyer twice. This is a design exercise; the system has not been benchmarked.
 
-## 1. Overview and requirements
+## Quick navigation
 
-Design a system for 7 million competing users and 10,000 tickets. Our approach is to evolve a simple database-backed application by identifying each bottleneck before adding infrastructure. The final design uses a distributed waiting room, horizontally scaled booking servers, preloaded Redis inventory buckets, atomic Lua reservations, PostgreSQL transactions and Kafka-driven payment and notifications.
+[Requirements](#1-requirements) · [Capacity](#2-capacity-estimates) · [Final architecture](#3-final-architecture) · [Design evolution](#4-design-evolution) · [APIs](#5-api-design) · [Database](#6-database-design) · [Booking flow](#7-end-to-end-booking-flow) · [Failures](#8-failure-handling-and-edge-cases) · [Performance](#9-final-performance-calculation)
 
-| Category | Price | Tickets |
-|---|---:|---:|
-| Public | ₹250 | 5,000 |
-| VIP | ₹1,000 | 3,000 |
-| VVIP | ₹1,500 | 2,000 |
-| Total | | 10,000 |
+## 1. Requirements
 
 ### Functional requirements
-
-- Users can view categories and prices, enter a waiting room and request a ticket.
-- Allocate one ticket per request; prevent overselling and duplicate requests.
-- Initiate payment, confirm successful bookings and release inventory on definitive failure.
-- Refund successful payments that cannot be fulfilled.
-- Provide booking status, notifications and booking history.
-- Recover incomplete operations after component failures.
+- Users authenticate, join a waiting room, and request tickets by event, category and quantity.
+- Three categories: PUBLIC (5,000 tickets at ₹250), VIP (3,000 at ₹1,000), VVIP (2,000 at ₹1,500).
+- Purchase using a pre-funded wallet; no external payment authorization during the sale.
+- Return a successful booking or a definitive rejection; allow status lookup and safe retry when the outcome is unknown.
+- Prevent selling the same ticket twice and charging twice for the same logical request.
+- Send booking notifications asynchronously.
+- No customer-facing reservation or payment hold. Internal in-flight allocation is only a technical mechanism.
 
 ### Non-functional requirements
-
-| Requirement | Target |
+| Requirement | Target / policy |
 |---|---|
-| Demand | 7 million users |
-| Allocation latency | Allocate 10,000 tickets within 3 seconds under healthy conditions and sufficient category demand |
-| Consistency | Strong for durable ticket ownership; eventual for cache and notifications |
-| Durability | No acknowledged allocation lost within configured database failure model |
-| Availability | Redundant services; fail closed when ownership cannot be guaranteed |
-| Fairness | Explicit queue policy, no advantage from repeated polling |
-| Security | Authenticated requests, signed admission tokens, verified payment callbacks |
+| Sale duration | 3 seconds in healthy operation |
+| Inventory correctness | No overselling or duplicate ticket ownership |
+| Financial correctness | Atomic wallet debit and booking; no negative balance |
+| Idempotency | Same user and request key produce at most one successful booking |
+| Durability | Synchronous PostgreSQL replication; safe failover required |
+| Availability | Prefer correctness over availability during critical failures |
+| Fairness | FIFO within each waiting-room partition, not global FIFO |
+| Scalability | Absorb burst traffic without forwarding it all to PostgreSQL |
 
-**Scope:** three seconds refers to durable ticket allocation, not external payment authentication or all seven million clients receiving responses. Reservations are temporary until payment succeeds. This is a design target, not a measured guarantee. Assume interchangeable tickets within a category and one ticket per request.
+The deadline is a performance objective, not a proven guarantee. During infrastructure failures, an unknown outcome must not be reported as a definitive rejection.
 
-## 2. Capacity estimation
+## 2. Capacity estimates
 
-- Incoming demand: 7,000,000 / 3 = approximately 2.33 million requests/s if every user submits once during the window. Instantaneous peaks may be higher.
-- Successful allocation rate: 10,000 / 3 = 3,334/s rounded up.
-- Only 0.143% of users can receive an initial allocation.
-- Admission batch: 10,000 users as an illustrative maximum, not a throughput guarantee.
-- Assuming a measured 1,000 allocation attempts/s per instance, ten instances could handle 10,000 attempts/s before downstream constraints. This is illustrative, not benchmark data.
-- At 10,000 transactions/s and 20 ms average transaction latency, Little's Law suggests 200 concurrent transactions. Bound connection pools across instances and test actual database capacity.
+| Metric | Assumption / calculation |
+|---|---|
+| Active users | 10 million |
+| Interested users | 5 million |
+| Peak incoming requests | 5M in one second × 1.2 headroom = 6M RPS |
+| Rate-limited traffic | 1M RPS |
+| API gateways | 1,000; average 6,000 incoming RPS each |
+| Waiting room servers | 100; average 10,000 admitted RPS each |
+| Admission controllers | 10 (illustrative) |
+| Minimum successful throughput | 10,000 / 3 = 3,334 tickets/s rounded up |
+| Target database throughput | 5,000 booking attempts/s (assuming one ticket per success) |
+| Maximum gross ticket revenue | ₹7,250,000 (₹72.5 lakh) |
 
-The main insight is that we should not send seven million requests to Redis inventory or PostgreSQL. Pre-warm infrastructure and control traffic before the booking tier.
+- Peak traffic assumes the specified arrival window; actual retries and polling may increase it.
+  - For sizing, assume one ticket per booking, adequate demand in every category, sufficient wallet balances, warm infrastructure and a single region.
+  - Multi-ticket requests consume permits by quantity, not simply by request count.
 
-## 3. Architecture evolution
-
-### Stage 1 — Single server and database
-
-```mermaid
-flowchart LR
- U[Users] --> S[Spring Boot server]
- S --> D[(PostgreSQL)]
- S --> P[Payment gateway]
-```
-
-Initially maintain three inventory rows with category, price, available count and version. Read the available count and version, update inventory using optimistic locking and insert a booking in the same transaction.
-
-```sql
-BEGIN;
-UPDATE inventory SET available = available - 1, version = version + 1
-WHERE category_id = :category AND version = :observed_version
-AND available > 0;
--- If exactly one row updated, insert booking; otherwise rollback.
-COMMIT;
-```
-
-A unique constraint on `(user_id, idempotency_key)` prevents duplicate requests. If insertion fails, roll back the inventory update. Optimistic locking still acquires a database write lock during UPDATE.
-
-**Problem identified:** waiting for payment inside the transaction holds the row lock and connection for an unpredictable duration. If payment succeeds externally but the database rolls back, money is still deducted. A Spring transaction cannot control the payment provider.
-
-**Solution:** commit the inventory deduction and pending booking before payment. Use a separate transaction for confirmation or compensation. This introduces temporary reservations and a distributed consistency problem addressed later.
-
-### Stage 2 — Horizontal scaling
+## 3. Final architecture
 
 ```mermaid
 flowchart TD
- U[Users] --> L[Load balancer]
- L --> A[Server 1]
- L --> B[Server 2]
- L --> C[Server N]
- A --> D[(PostgreSQL)]
- B --> D
- C --> D
+    C[Clients] --> LB[Load balancer]
+    LB --> G[API gateways: JWT and local token bucket]
+    G <--> RL[Redis global token leases]
+    G --> W[Waiting rooms: bounded in-memory FIFO]
+    W <--> D[Redis Cluster: user dedup]
+    W --> A[Admission controllers: bounded concurrency]
+    A <--> P[Redis permit budget]
+    A --> B[Booking services]
+    B <--> I[Redis category sets and allocation metadata]
+    B --> DB[(PostgreSQL primary: ACID purchase)]
+    DB --> R1[(Synchronous replica 1)]
+    DB --> R2[(Synchronous replica 2)]
+    DB -.->|Committed outbox| CDC[Debezium CDC]
+    CDC -.-> K[Kafka]
+    K -.-> N[Notification Service]
+    N --> U[Email / SMS / Push]
+    DB -->|Durable commit ACK| B
+    B -->|Booking outcome| A
 ```
 
-Make booking servers stateless and horizontally scalable. Use bounded thread and connection pools. Java synchronized locks cannot coordinate different JVMs.
+- Redis boxes represent logical responsibilities; independent deployments or resource isolation should be considered so limiter traffic cannot starve inventory.
+  - Booking success returns after durable SQL commit, not after Kafka publication.
 
-**Problem identified:** more servers move the bottleneck to the database. Millions of requests contend for three inventory rows. Optimistic version conflicts cause retries. A conditional decrement without a version read reduces retries but still serializes writes to each row.
+## 4. Design evolution
 
-### Stage 3 — Waiting room and admission controller
+### Stage 1: Simple SQL inventory counter
+
+**Bottleneck identified**
+- Shared SQL inventory rows and external payment latency.
+
+**Refinement**
+- Move allocation out of the shared SQL counter; later replace external payment with a wallet.
+
+**Remaining trade-off**
+- Redis durability and admission control still need a design.
 
 ```mermaid
 flowchart LR
- U[7 million users] --> E[CDN / WAF / Gateway]
- E --> W[Distributed waiting room]
- W --> A[Admission controller]
- A -->|Bounded batches| L[Load balancer]
- L --> S[Booking servers]
- S --> D[(PostgreSQL)]
+ C[Client] --> L[Load balancer] --> B[Booking service]
+ B --> D[(SQL inventory counter)]
+ B --> P[External payment API]
+ classDef risk fill:#fee2e2,stroke:#b91c1c,color:#450a0a
+ class D,P risk
 ```
 
-Register users before the sale where possible. Partition waiting-room state by sale and category. Deduplicate entries by authenticated user and use FIFO within each category with deterministic tie-breaking. Issue signed short-lived admission tokens bound to user, event, category and admission ID. Enforce token replay controls and rate limits.
+- We started with one inventory counter per category. The service reads the count, decrements it using optimistic locking, inserts a booking and calls the payment API.
+  - Keep the inventory update and booking in one database transaction.
 
-Release an illustrative batch of 10,000 users, initially distributed according to category inventory and demand. If all users request Public tickets, only 5,000 can succeed; category-aware admission avoids leaving VIP inventory unused. Replenish permits based on remaining inventory, completed attempts and expired permits. Use bounded in-flight requests and capacity feedback rather than releasing all 700 batches. Jitter polling or use push updates to prevent synchronized traffic spikes.
+- **Concurrency and payment details:** thousands of buyers contend for the same three inventory rows.
+  - Optimistic locking causes conflicts and retries; pessimistic locking serializes writers.
+  - An external payment API cannot join the local database transaction.
+  - A payment can succeed while the booking fails or its acknowledgement is lost.
 
-**Problem identified:** even admitted requests contend on the same inventory rows. We need faster selection and independent inventory records.
+- **Decision:** remove the shared counter from the critical database write path and avoid external payment calls during the sale.
+  - The initial refund/compensation idea is superseded by the pre-funded wallet design below.
 
-### Stage 4 — Redis and Lua
+### Stage 2: Kafka buffering and Redis inventory
 
-A Redis counter is a natural first optimization. But separate GET and DECR operations can race. Distributed locking adds network round trips, lock ownership and expiration complexity. A short Lua script executes the check and mutation without interleaving on the owning Redis shard.
+**Bottleneck identified**
+- Kafka queueing, response coordination, Redis counter durability and database bucket complexity.
 
-Instead of only maintaining a counter, pre-create individual ticket IDs. Redis selects one specific ticket and marks it reserved. This also removes the need to update a shared inventory row in PostgreSQL.
+**Refinement**
+- Use a waiting room and direct booking calls; retain Kafka only for asynchronous events.
+
+**Remaining trade-off**
+- Millions of incoming requests still need to be throttled.
 
 ```mermaid
 flowchart LR
- S[Booking server] --> L[Atomic Lua script]
- L --> I[(Available ticket IDs)]
- L --> R[(Reservation metadata)]
- L --> K[(Idempotency mapping)]
- L -->|Ticket and reservation ID| S
+ C[Client] --> G[Gateway] --> K[Kafka queue] --> B[Booking consumer]
+ B --> R[(Redis counter)] --> D[(PostgreSQL)]
 ```
 
-**Problem identified:** a single Redis key is owned by one shard. Redis Cluster does not automatically distribute a hot key. Redis persistence and replication also do not guarantee zero lost writes in every failure.
+- Our next design put Kafka before the booking service and moved the inventory counter to Redis.
+  - We considered database inventory buckets to distribute counter contention.
 
-### Stage 5 — Pre-create buckets before the sale
+- **Queueing details:** Kafka adds queueing and asynchronous response coordination to a three-second synchronous sale.
+  - Database buckets introduce allocation and reconciliation complexity.
+  - Redis counters alone cannot guarantee durability after failover.
 
-Split inventory into independent buckets before opening. Example: five buckets per category, 15 total. Actual bucket count is determined by load testing.
+The waiting room already controls the burst. We removed Kafka from the booking path and dropped the database bucket idea.
+
+### Stage 3: Distributed rate limiter
+
+**Bottleneck identified**
+- A centralized limiter contacted per request would receive up to 6M RPS; even admitted traffic is 1M RPS. Independent local limits cannot reliably enforce a global budget.
+
+**Refinement**
+- Lease batches of 1,000 tokens atomically; reduce successful Redis lease calls to about 1,000/s at 1M admitted RPS.
+
+**Remaining trade-off**
+- Lease retries, lost tokens and failover inaccuracies remain; 1M RPS is still too much for booking.
 
 ```mermaid
 flowchart TD
- S[Booking servers] --> R[Bucket router]
- R --> P[Public: 5000]
- R --> V[VIP: 3000]
- R --> X[VVIP: 2000]
- P --> P1[5 buckets x 1000]
- V --> V1[5 buckets x 600]
- X --> X1[5 buckets x 400]
- P1 --> C[(Redis Cluster primaries)]
- V1 --> C
- X1 --> C
+ C[6M incoming RPS] --> L[Load balancer] --> G[1000 gateways]
+ R[(Global Redis token bucket)] <-->|Batch of 1000 tokens| G
+ G -->|1M RPS| W[Waiting rooms]
+ G -->|Excess traffic| X[429 response]
 ```
 
-Before opening: generate 10,000 ticket IDs, assign immutable bucket IDs, persist records in PostgreSQL, preload Redis from a consistent snapshot, verify counts and warm scripts/connections. Distribute hash slots across physical Redis primaries; logical buckets are not necessarily separate physical shards.
+- A central token bucket grants batches of tokens to gateways using an atomic Lua operation.
+  - Each gateway consumes its local lease without contacting Redis per request.
+  - Example: 1M tokens/s divided by batches of 1,000 ≈ 1,000 successful lease allocations/s (not including retries).
+  - Use short lease validity, bounded local capacity and backoff.
+  - Reject excess requests with 429 and jittered retry guidance.
 
-Route using a stable hash of request identity. If a bucket is empty, try other eligible buckets in a bounded deterministic order. Do not declare a category sold out because one bucket is empty. Global idempotency is enforced in PostgreSQL even if retries cross Redis slots.
+- Gateway crashes can lose unused leased tokens; this is acceptable.
+  - Redis Sentinel failover may lose recent grants because replication is asynchronous.
+  - Temporary rate-limit inaccuracies are acceptable; booking admission remains separately bounded.
+  - During limiter outage, use valid local leases then fail closed.
+  - Ticket correctness does not depend on the rate limiter.
 
-**Problem identified:** Redis can reserve a ticket but the application can crash before persisting it. Redis and PostgreSQL are independent systems.
+### Stage 4: Distributed waiting room
 
-### Stage 6 — Durable database transaction and rollback
+**Bottleneck identified**
+- Sending 1M RPS directly to booking overwhelms SQL. A centralized queue would concentrate traffic and repeated requests waste capacity.
 
-Redis is the fast selection layer; PostgreSQL remains the final authority. Conditionally update the individual ticket row, insert booking and outbox records in one short transaction. Return success only after commit. Independent ticket rows eliminate the common counter contention.
+**Refinement**
+- Distribute bounded FIFO queues across 100 servers; use Redis only for user/event deduplication.
 
-If the transaction definitively rolls back, safely release the Redis reservation. If commit outcome is unknown, look up the request on the primary before releasing. A generation fence prevents delayed database writes from claiming an already released reservation (Section 9).
+**Remaining trade-off**
+- Local FIFO is not global fairness; crashes lose queues. A separate admission budget is needed.
 
-### Stage 7 — Payment and compensation
+```mermaid
+flowchart LR
+ G[Gateway] --> W[100 waiting room servers]
+ W <-->|User dedup only| R[(Redis Cluster)]
+ W --> Q[Bounded local FIFO] --> A[Admission controller] --> B[Booking service]
+```
 
-After durable allocation, initiate payment outside the database transaction. Booking status is PENDING_PAYMENT. On success, confirm the booking and mark ticket SOLD atomically. On definitive failure, cancel the booking and restore the ticket in a new transaction. This is a compensating transaction (Saga), not rollback of an already committed transaction.
+- Use bounded concurrent in-memory FIFO queues on 100 waiting-room servers.
+  - Redis Cluster stores deduplication keys `(event_id,user_id)` with expiry; shard by user using native Redis hash slots.
+  - Do not store the queues themselves in Redis.
+  - A queue ticket identifies its owning server; status routing must reach that server or a routing layer.
 
-If payment succeeds but the server crashes, use verified webhooks and reconciliation to confirm the existing allocation. If the ticket has already been released, initiate an idempotent refund. A timeout is not proof of payment failure.
+- FIFO applies only within a server. A crash loses its queue and can leave a dedup key behind until expiry.
+  - Clients can rejoin after expiry; bound polling and use jitter.
+  - Queue capacity and memory sizing require testing.
 
-### Stage 8 — Kafka, outbox and notifications
+### Stage 5: Inventory-aware admission controller
 
-Payment and notification APIs introduce external latency. Move them to asynchronous workers. Directly publishing Kafka events after committing the database creates a dual-write gap. Insert an outbox event in the same transaction as the booking. Debezium CDC reads committed PostgreSQL WAL and publishes to Kafka.
+**Bottleneck identified**
+- A fixed 5,000 requests/s rate ignores remaining inventory, category demand and failed purchases; releasing all queued requests overloads SQL.
 
-Kafka is not on the synchronous allocation critical path. Consumers process payments, refunds, cache updates and notifications independently. Delivery can be duplicated, so consumers must be idempotent.
+**Refinement**
+- Lease 10,000 inventory permits by quantity, recover failed permits and bound execution concurrency independently.
 
-## 4. Final high-level architecture
+**Remaining trade-off**
+- Timeout recovery may over-admit; PostgreSQL must reject conflicting allocations.
 
 ```mermaid
 flowchart TD
- U[7 million users] --> E[CDN / WAF / API gateway]
- E --> W[Partitioned waiting room]
- W --> A[Admission controller: 10000-user batches]
- A -->|Signed admission token| L[Load balancer]
- subgraph APP[Horizontally scaled booking tier]
- L --> B1[Spring Boot 1]
- L --> B2[Spring Boot 2]
- L --> BN[Spring Boot N]
- B1 --> R[Bucket routing and Lua client]
- B2 --> R
- BN --> R
- R --> T[Allocation transaction]
- end
- R <-->|Atomic reservation| C[(Redis Cluster: preloaded buckets)]
- T <-->|Conditional update and commit| D[(PostgreSQL: tickets / bookings / outbox)]
- T -->|Durable allocation response| E
- D -->|Synchronous replication| ST[(Standby)]
- D -->|WAL| CDC[Debezium CDC]
- CDC --> K[(Kafka)]
- K --> P[Payment worker]
- P <-->|Idempotent payment API| G[Payment gateway]
- G -->|Verified webhook| H[Outcome handler]
- H --> D
- P --> D
- K --> S[Redis projection worker]
- S --> C
- K --> N[Notification worker]
- N --> U
- K --> F[Refund worker]
- F --> G
- F --> D
- X[Reconciliation and expiry worker] --> D
- X --> C
- X --> G
- C -.-> A
- D -.-> A
+ W[Waiting room queues] --> A[10 admission controllers]
+ P[(10000 ticket permit budget)] <-->|Atomic batch leases| A
+ A --> C[Bounded execution concurrency] --> B[Booking service]
+ B -->|Definitive failure| P
+ B -->|Success| S[Consume permit permanently]
 ```
 
-Dotted arrows represent capacity feedback. Routing and allocation transaction are logical responsibilities inside booking instances, not mandatory separate services.
+- We first considered admitting 5,000 requests/s.
+  - We switched to 10,000 ticket permits shared across controllers. A separate concurrency limit controls how many bookings execute at once.
 
-## 5. Database schema
+- Redis atomically leases permit batches to controllers; this budget does not refill with time.
+- Initial allocation may be 1,000 permits per controller; redistribute unused permits across uneven queues and categories.
+- Consume permits by requested quantity; return permits on definitive failure and replenish from waiting users.
+- Timeout-based permit recovery is acceptable even if the original request is still running, because PostgreSQL prevents overselling. Release each permit at most once and bound over-admission.
+- Pause when all remaining inventory is in flight; do not declare sold out until durable sales confirm it.
 
-PostgreSQL provides transactional ownership checks and unique constraints. Monetary amounts are stored in minor units (₹250 = 25,000 paise). The following is reference DDL.
+The 10,000 permits are an inventory budget, not a database connection count.
 
-```sql
-CREATE TABLE events (
- event_id bigint PRIMARY KEY, sale_starts_at timestamptz NOT NULL
-);
-CREATE TABLE categories (
- category_id bigint PRIMARY KEY, event_id bigint NOT NULL REFERENCES events,
- name text NOT NULL, price_minor bigint NOT NULL CHECK(price_minor >= 0),
- currency char(3) NOT NULL DEFAULT 'INR', UNIQUE(event_id,name)
-);
-CREATE TABLE tickets (
- ticket_id bigint PRIMARY KEY, category_id bigint NOT NULL REFERENCES categories,
- bucket_id int NOT NULL, generation bigint NOT NULL DEFAULT 0,
- status text NOT NULL CHECK(status IN ('AVAILABLE','RESERVED','SOLD')),
- reservation_id uuid,
- CHECK ((status = 'AVAILABLE') = (reservation_id IS NULL))
-);
-CREATE TABLE bookings (
- booking_id uuid PRIMARY KEY, ticket_id bigint NOT NULL REFERENCES tickets,
- user_id bigint NOT NULL, reservation_id uuid NOT NULL UNIQUE,
- idempotency_key text NOT NULL, request_hash text NOT NULL,
- amount_minor bigint NOT NULL, currency char(3) NOT NULL,
- status text NOT NULL CHECK(status IN ('PENDING_PAYMENT','CONFIRMED',
- 'CANCELLED','REFUND_PENDING','REFUNDED')),
- expires_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
- updated_at timestamptz NOT NULL DEFAULT now(), UNIQUE(user_id,idempotency_key)
-);
-CREATE UNIQUE INDEX one_active_booking ON bookings(ticket_id)
- WHERE status IN ('PENDING_PAYMENT','CONFIRMED');
-CREATE TABLE payments (
- payment_id uuid PRIMARY KEY, booking_id uuid NOT NULL UNIQUE REFERENCES bookings,
- provider_payment_id text UNIQUE, provider_idempotency_key text NOT NULL UNIQUE,
- amount_minor bigint NOT NULL, status text NOT NULL,
- updated_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE TABLE outbox (
- event_id uuid PRIMARY KEY, aggregate_id text NOT NULL, event_type text NOT NULL,
- payload jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE TABLE processed_events (
- consumer_name text NOT NULL, event_id text NOT NULL,
- PRIMARY KEY(consumer_name,event_id)
-);
-CREATE INDEX ticket_bucket ON tickets(category_id,bucket_id);
-CREATE INDEX booking_history ON bookings(user_id,created_at DESC,booking_id DESC);
-CREATE INDEX pending_expiry ON bookings(expires_at) WHERE status='PENDING_PAYMENT';
+### Stage 6: Pre-generated ticket IDs and atomic Redis allocation
+
+**Bottleneck identified**
+- A shared counter causes contention; separate Redis read/decrement operations race, and explicit locks add coordination. A category set itself remains a hot key.
+
+**Refinement**
+- Pre-generate IDs, atomically allocate with Lua, and conditionally update distinct SQL rows. Keep category-level sets rather than adding unnecessary buckets.
+
+**Remaining trade-off**
+- Redis scripts serialize per shard; assumed 30K scripts/s needs testing. Redis failover can reintroduce IDs.
+
+```mermaid
+flowchart TD
+ D[(Pre-generated SQL ticket rows)] -->|Before sale| R[Redis inventory]
+ R --> P[PUBLIC set: 5000 IDs]
+ R --> V[VIP set: 3000 IDs]
+ R --> X[VVIP set: 2000 IDs]
+ P --> L[Atomic Lua allocation]
+ V --> L
+ X --> L
+ L --> B[Booking service] --> U[(Conditional SQL ticket update)]
 ```
+
+- Pre-create 10,000 individual ticket rows in PostgreSQL before the sale.
+  - Populate Redis sets with the corresponding IDs by category.
+  - Example keys: `inventory:{501:PUBLIC}:v1:available` and analogous VIP/VVIP keys.
+
+- Use one short Lua script to check `SCARD >= quantity`, perform `SPOP` for the requested quantity, and record allocation metadata atomically.
+  - Related keys must share a Redis Cluster hash slot.
+  - No explicit distributed lock is needed.
+  - A production script also records request/allocation identity and processing metadata for recovery.
+
+```lua
+-- Illustrative allocation core; production also records ownership and recovery metadata.
+local q = tonumber(ARGV[1])
+if q == nil or q < 1 or q ~= math.floor(q) then return {} end
+if redis.call('SCARD', KEYS[1]) < q then return {} end
+return redis.call('SPOP', KEYS[1], q)
+```
+
+- Individual ticket IDs let unrelated purchases update different rows instead of competing for one counter.
+  - Redis is a fast allocator, not the source of truth.
+  - PostgreSQL conditionally updates tickets only if still AVAILABLE.
+
+- Each category set is a hot key. Lua scripts execute serially on its shard.
+  - At an assumed 30,000 scripts/s, 8,000 public requests require about 267 ms of service time.
+  - With 10,000 scripts on one shard, about 333 ms.
+  - Separate category shards can process in parallel, but hash slots do not guarantee distinct physical shards; verify placement.
+  - Avoid further sharding until benchmarks justify it.
+
+### Stage 7: Database selection
+
+**Bottleneck identified**
+- Write-heavy traffic suggests Cassandra, but ordinary writes do not enforce ticket ownership and atomic wallet/booking updates across rows. LWT adds coordination.
+
+**Refinement**
+- Choose PostgreSQL for conditional updates and a single ACID transaction across booking, ticket, wallet, ledger and outbox.
+
+**Remaining trade-off**
+- WAL, indexes, storage, synchronous replication and database connections become capacity constraints.
+
+```mermaid
+flowchart LR
+ B[Booking service] --> R[(Redis: fast allocation)]
+ B --> P[(PostgreSQL: authoritative ACID)]
+ P --> T[Ticket ownership]
+ P --> W[Wallet and ledger]
+ P --> O[Booking and outbox]
+```
+
+- We considered Cassandra because the booking workload is write-heavy.
+  - Ordinary Cassandra writes do not provide the conditional ownership and multi-row financial transaction semantics needed here; lightweight transactions introduce coordination costs and do not replace general multi-row ACID transactions.
+
+- We chose PostgreSQL so the ticket, booking, wallet, ledger and outbox can share one transaction.
+  - Redis for ephemeral allocation, admission and deduplication.
+  - Different user wallet rows and ticket rows reduce contention, though indexes, WAL, CPU and storage remain shared bottlenecks.
+
+### Stage 8: Payment redesign: pre-funded wallet
+
+**Bottleneck identified**
+- External payment latency and uncertain payment outcomes can exceed three seconds; holding tickets until payment also conflicts with the sale deadline.
+
+**Refinement**
+- Require pre-funded wallets and atomically debit and sell within PostgreSQL; roll back all writes on failure.
+
+**Remaining trade-off**
+- Wallet funding is outside the sale; concurrent debits on the same wallet can contend.
+
+```mermaid
+flowchart TD
+ W[Pre-funded wallet] --> T[Single SQL transaction]
+ T --> B[Insert booking] --> D[Debit wallet] --> S[Sell ticket] --> L[Ledger and outbox]
+ L --> C{All checks pass?}
+ C -->|Yes| A[Commit and confirm]
+ C -->|No| R[Rollback all writes]
+```
+
+- We considered holding tickets until payment, but a buyer or payment provider could take longer than the entire sale window.
+  - Require users to fund their wallets before the sale.
+  - The purchase debits the wallet and sells tickets in one PostgreSQL transaction.
+  - Wallet top-up, provider reconciliation and refunds outside the sale are separate workflows, not fully designed here.
+
+### Stage 9: Idempotency and transactional outbox
+
+**Bottleneck identified**
+- Lost booking acknowledgements cause retries and potential double debit. Separate SQL and Kafka writes can lose events; CDC replay can duplicate notifications.
+
+**Refinement**
+- Enforce unique user/request keys, insert booking first, commit outbox with purchase and deduplicate downstream events.
+
+**Remaining trade-off**
+- External notification providers need idempotency for strict duplicate prevention; CDC lag and WAL retention require monitoring.
+
+```mermaid
+flowchart LR
+ B[Booking service] --> D[(SQL booking + outbox)]
+ D -->|Durable commit| U[User confirmation]
+ D -.-> C[Debezium CDC] -.-> K[Kafka] -.-> N[Notification service]
+```
+
+- Use `UNIQUE(user_id, idempotency_key)` in PostgreSQL.
+  - Insert the booking first to detect duplicates before wallet debit.
+  - A retry returns the original booking; verify request parameters match the original key.
+  - Redis booking idempotency is optional, not required for correctness.
+
+- Insert an outbox event in the same transaction as the booking.
+  - Debezium CDC publishes it to Kafka.
+  - Notification Service consumes asynchronously.
+  - Kafka is not on the critical booking path.
+
+## 5. API design
+
+| Method and path | Purpose |
+|---|---|
+| `POST /events/{eventId}/waiting-room/join` | Authenticate, deduplicate and enqueue; return queue token |
+| `GET /events/{eventId}/waiting-room/status` | Return queue/admission state; rate limit polling |
+| `POST /events/{eventId}/bookings` | Purchase tickets using JWT, admission token and idempotency key |
+| `GET /bookings/{bookingId}` | Retrieve authorized booking |
+| `GET /bookings/status?key=REQ101` | Resolve uncertain outcome by authenticated user and key |
+
+Example purchase:
+
+```http
+POST /events/501/bookings
+Authorization: Bearer <JWT>
+Idempotency-Key: REQ101
+Content-Type: application/json
+
+{"category":"PUBLIC","quantity":1,"admissionToken":"opaque-token"}
+```
+
+```json
+{"bookingId":9001,"status":"SOLD","ticketIds":[1001],"amount":250,"currency":"INR"}
+```
+
+- Validate token binding to event/user, category, quantity and expiry; derive price server-side.
+  - Use 409 for definitive inventory or key conflicts, 429 for throttling, and 503 or a status response for uncertain/unavailable processing.
+  - Do not claim rejection when commit outcome is unknown.
+  - The exact HTTP contract and token format are proposed implementation details.
+
+## 6. Database design
 
 ```mermaid
 erDiagram
- EVENTS ||--o{ CATEGORIES : contains
- CATEGORIES ||--o{ TICKETS : contains
- TICKETS ||--o{ BOOKINGS : history
- BOOKINGS ||--o| PAYMENTS : payment_intent
+ USERS ||--o{ BOOKINGS : makes
+ USERS ||--|| WALLETS : owns
+ USERS ||--o{ WALLET_LEDGER : has
+ EVENTS ||--o{ EVENT_PRICE : offers
+ EVENT_PRICE ||--o{ TICKETS : defines
+ EVENT_PRICE ||--o{ BOOKINGS : selected
+ BOOKINGS o|--o{ TICKETS : contains
+ BOOKINGS ||--o{ WALLET_LEDGER : records
  BOOKINGS ||--o{ OUTBOX : emits
 ```
 
-Outbox relationship is logical. A ticket may have multiple historical cancelled bookings but only one active booking. A single payment intent per booking is assumed; multiple payment attempts would require an attempt table. Prices are calculated server-side. Avoid unnecessary indexes on the write-heavy allocation path.
+Store money in paise or exact decimal. Proposed schema:
 
-## 6. API design
+| Table | Important columns / constraints |
+|---|---|
+| users | user_id PK |
+| events | event_id PK, name, sale_start, sale_end |
+| event_price | price_id PK, event_id FK, category, unit_price, UNIQUE(event_id,category) |
+| tickets | ticket_id PK, price_id FK, status AVAILABLE/SOLD, booking_id nullable FK |
+| bookings | booking_id PK, user_id FK, price_id FK, quantity, amount, status, idempotency_key NOT NULL, request_hash, UNIQUE(user_id,idempotency_key) |
+| wallets | user_id PK/FK, balance CHECK(balance >= 0) |
+| wallet_ledger | ledger_id PK, user_id FK, booking_id FK, amount, type, UNIQUE(booking_id,type) for purchase debit |
+| outbox | event_id UUID PK, aggregate_id, event_type, payload, created_at |
+| processed_events | consumer_name, event_id, processed_at, composite PK (consumer-side database) |
+| payments | optional top-up/provider transaction record, provider_reference UNIQUE; outside sale transaction |
 
-| Method | Endpoint | Purpose |
-|---|---|---|
-| GET | `/events/{id}` | Sale details and categories |
-| POST | `/events/{id}/waiting-room` | Join or recover queue entry |
-| GET | `/waiting-room/{entryId}` | Admission status/token |
-| POST | `/bookings` | Allocate ticket |
-| GET | `/bookings/{id}` | Booking status |
-| GET | `/bookings/{id}/payment` | Retrieve payment session |
-| POST | `/payments/webhook` | Payment callback |
-| GET | `/bookings?cursor=...&limit=20` | Booking history |
+- Indexes: primary keys and unique constraints; `tickets(price_id,status)` for inventory recovery (or partial index on available tickets), `tickets(booking_id)` for booking lookup, `bookings(user_id,created_at)` if history is needed.
+  - Include timestamps in relevant tables.
+  - Index costs must be included in benchmarks.
+  - Ticket status and booking ownership should have consistent CHECK constraints.
 
-```http
-POST /bookings
-Authorization: Bearer <token>
-Idempotency-Key: unique-request-id
-Content-Type: application/json
-
-{"eventId":101,"categoryId":1,"admissionToken":"signed-token"}
-```
-
-Response after durable commit (HTTP 201):
-
-```json
-{"bookingId":"d452aa72-858e-4c4b-b59e-70ce32c88211","status":"PENDING_PAYMENT","amountMinor":25000,"currency":"INR","paymentStatus":"INITIALIZING"}
-```
-
-Identical retries return existing outcome; reused keys with different request parameters return 409. Use 409 for unavailable inventory, 429 for admission limits and 503 for temporary unavailability. Unknown commit outcomes are retryable with the same key. Status lookup remains available after admission closes.
-
-Booking history uses composite indexing and keyset pagination:
+### Atomic purchase transaction
 
 ```sql
-SELECT * FROM bookings WHERE user_id=:user_id
-AND (created_at,booking_id) < (:last_time,:last_id)
-ORDER BY created_at DESC,booking_id DESC LIMIT 20;
+BEGIN;
+INSERT INTO bookings (booking_id,user_id,price_id,quantity,amount,status,idempotency_key,request_hash)
+VALUES (:bid,:uid,:pid,:qty,:amount,'SOLD',:key,:hash)
+ON CONFLICT (user_id,idempotency_key) DO NOTHING
+RETURNING booking_id;
+-- If no row returned: fetch original booking in a new statement under READ COMMITTED,
+-- validate request hash, end transaction, compensate unused allocation safely.
+
+UPDATE wallets SET balance = balance - :amount
+WHERE user_id = :uid AND balance >= :amount;
+-- Require exactly one updated row; otherwise ROLLBACK.
+
+UPDATE tickets SET status = 'SOLD', booking_id = :bid
+WHERE ticket_id IN (:allocated_ids) AND price_id = :pid AND status = 'AVAILABLE';
+-- Require affected row count = requested quantity; otherwise ROLLBACK.
+
+INSERT INTO wallet_ledger (...) VALUES (...);
+INSERT INTO outbox (...) VALUES (...);
+COMMIT;
 ```
 
-Omit cursor predicate on first page. Encode and sign cursor values, binding them to the query scope.
+- This SQL illustrates the transaction; it is not a runnable migration.
+  - For multiple ticket IDs use parameterized arrays or equivalent, validate uniqueness, and acquire locks in consistent order where needed to reduce deadlocks.
+  - READ COMMITTED plus conditional updates and unique constraints is sufficient for these invariants.
+  - PostgreSQL serializes conflicting updates; if a stale allocation loses, the whole wallet debit rolls back.
 
-## 7. Redis data model and Lua script
-
-| Key | Type | Purpose |
-|---|---|---|
-| `{101:public:1}:available` | Set | Available ticket IDs |
-| `{101:public:1}:generation` | Hash | Durable generation per ticket |
-| `{101:public:1}:owners` | Hash | Reservation metadata |
-| `{101:public:1}:expiry` | Sorted set | Provisional deadlines |
-| `{101:public:1}:request:<hash>` | String | Request mapping |
-
-All keys accessed by a script share a Redis Cluster hash tag. Request keys are scoped to authenticated user and idempotency key. The script assumes validated arguments and pre-initialized key types. Lua isolation does not automatically roll back earlier writes on runtime error.
-
-```lua
--- KEYS: available, generation, owners, expiry, request
--- ARGV: reservation_id, user_id, deadline_ms, request_ttl_ms
-local existing = redis.call('GET', KEYS[5])
-if existing then return existing end
-local ticket = redis.call('SPOP', KEYS[1])
-if not ticket then return false end
-local generation = redis.call('HGET', KEYS[2], ticket)
-if not generation then
-  redis.call('SADD', KEYS[1], ticket)
-  return redis.error_reply('MISSING_GENERATION')
-end
-local value = cjson.encode({ticket=ticket,generation=generation,
- reservation=ARGV[1],user=ARGV[2]})
-redis.call('HSET',KEYS[3],ticket,value)
-redis.call('ZADD',KEYS[4],ARGV[3],ticket)
-redis.call('SET',KEYS[5],value,'PX',ARGV[4])
-return value
-```
-
-The short provisional deadline is separate from the longer payment deadline. Never automatically return a ticket to the available set just because a key expires. Expired request mappings must be removed or reconciled with ownership checks; database idempotency remains authoritative.
-
-## 8. End-to-end booking flow
+## 7. End-to-end booking flow
 
 ```mermaid
 sequenceDiagram
  participant U as User
+ participant G as Gateway / waiting room
  participant A as Admission
  participant B as Booking service
  participant R as Redis
  participant D as PostgreSQL
- participant K as CDC / Kafka
- participant P as Payment worker
- participant G as Payment gateway
- U->>A: Join waiting room
- A-->>U: Signed admission token
- U->>B: Book with token and idempotency key
- B->>D: Check existing request
- B->>R: Atomic Lua reservation
- R-->>B: Ticket, generation, reservation ID
- B->>D: Ticket update + booking + outbox
- alt Commit succeeds
- D-->>B: Durable allocation
- B-->>U: Pending payment
- D-->>K: Committed outbox via WAL
- K->>P: BookingAllocated
- P->>G: Create payment session idempotently
- G-->>P: Session reference
- P->>D: Persist session
- U->>G: Complete payment authentication
- G->>P: Verified payment outcome
- P->>D: Outcome transaction + outbox
- D-->>K: Booking outcome event
- K-->>U: Notification via consumer
- else Definite rollback
- D-->>B: Transaction failed
- B->>R: Safe release after database fencing
- B-->>U: Retry or rejection
- end
+ U->>G: Join and purchase request
+ G->>A: Eligible request
+ A->>B: Permit + stable request key
+ B->>R: Atomic allocation
+ R-->>B: Ticket IDs
+ B->>D: Booking + wallet + ticket + ledger + outbox
+ D-->>B: Durable commit ACK
+ B-->>U: SOLD (via gateway)
+ B->>R: Clean allocation metadata
 ```
 
-### Allocation transaction
+1. Gateway authenticates and rate limits locally using leased tokens.
+2. Waiting room deduplicates user and enqueues within bounded memory.
+3. Admission controller grants category/quantity permits and forwards request with stable idempotency key.
+4. Booking service atomically allocates IDs from Redis and records processing metadata.
+5. PostgreSQL inserts booking, debits wallet, conditionally sells tickets, inserts ledger and outbox in one transaction.
+6. Commit waits for required durable WAL acknowledgements. Return success only after commit is confirmed.
+7. Clean up Redis allocation metadata. On confirmed failure, safely return eligible IDs and release permits once.
+8. CDC publishes the committed outbox event to Kafka; Notification Service processes it idempotently.
 
-```sql
-BEGIN;
-UPDATE tickets SET status='RESERVED',reservation_id=:reservation_id,
- generation=generation+1
-WHERE ticket_id=:ticket_id AND status='AVAILABLE'
- AND generation=:observed_generation
-RETURNING generation;
--- Require exactly one updated row, otherwise ROLLBACK.
-INSERT INTO bookings (...) VALUES (...);
-INSERT INTO outbox (...) VALUES (...); -- BookingAllocated
-COMMIT;
-```
+## 8. Failure handling and edge cases
 
-If the unique request constraint fails, roll back and read the existing booking. No Redis, Kafka or payment calls inside the transaction. The preliminary lookup is optional for optimization, but the unique constraint is mandatory. PostgreSQL READ COMMITTED is sufficient for these conditional updates.
-
-### Payment outcome and compensation
-
-Lock the booking row, verify provider reference, amount and currency, and enforce legal state transitions. For success, update matching ticket to SOLD and booking to CONFIRMED. For failure, transition PENDING_PAYMENT to CANCELLED and release the matching ticket. Update payment and outbox in the same transaction. Unexpected affected-row counts roll back and trigger an alert.
-
-```sql
--- Within a transaction; only continue if one booking row changes.
-UPDATE bookings SET status='CANCELLED',updated_at=now()
-WHERE booking_id=:booking_id AND status='PENDING_PAYMENT'
-RETURNING ticket_id,reservation_id;
-UPDATE tickets SET status='AVAILABLE',reservation_id=NULL,generation=generation+1
-WHERE ticket_id=:ticket_id AND reservation_id=:reservation_id
-AND status='RESERVED';
--- Require one ticket row; persist payment outcome and outbox; commit.
-```
-
-Duplicate failure webhooks cannot release inventory twice because only the first pending-to-cancelled transition succeeds.
-
-```mermaid
-stateDiagram-v2
- [*] --> Available
- Available --> RedisReserved: Lua provisional claim
- RedisReserved --> PendingPayment: DB commit
- RedisReserved --> Available: Fenced recovery
- PendingPayment --> Confirmed: Payment success
- PendingPayment --> Cancelled: Failure or safe expiry
- Cancelled --> RefundPending: Late captured payment
- RefundPending --> Refunded: Refund success
- Confirmed --> [*]
- Refunded --> [*]
-```
-
-Cancelled bookings remain historical; their tickets independently become available for another booking.
-
-## 9. Failure handling and recovery
-
-### Redis reservation succeeds but database write fails
-
-A recovery worker scans expired provisional reservations. Simply checking AVAILABLE and then releasing Redis is unsafe: a delayed allocation could commit between the check and release. Fence the old generation in PostgreSQL first.
-
-```sql
-UPDATE tickets SET generation=generation+1
-WHERE ticket_id=:ticket_id AND status='AVAILABLE'
-AND generation=:old_generation RETURNING generation;
-```
-
-Persist a release event in the same transaction. After commit, use Lua compare-and-release to verify the reservation owner and apply the new generation. A delayed allocation using the old generation cannot succeed. If zero rows change, inspect the primary: preserve a committed allocation or reconcile an already advanced generation. A definitive rollback can use the same fenced release path.
-
-```mermaid
-sequenceDiagram
- participant B as Booking worker
- participant R as Redis
- participant D as PostgreSQL
- participant X as Recovery worker
- B->>R: Reserve ticket at generation g
- Note over B: Worker crashes or stalls
- X->>R: Find expired provisional reservation
- X->>D: Fence AVAILABLE ticket at generation g
- alt Fence wins
- D-->>X: Commit generation g+1 and outbox
- X->>R: Compare owner and release at g+1
- B->>D: Delayed allocation using g
- D-->>B: Rejected stale generation
- else Allocation already committed
- D-->>X: Ticket RESERVED or SOLD
- X->>R: Preserve committed ownership
- end
-```
-
-### Redis crash and recovery
-
-Pause admission, drain or fence old allocation workers, invalidate outstanding provisional generations and rebuild Redis from a consistent PostgreSQL snapshot. Use a new Redis namespace so stale workers cannot mutate rebuilt state. Replay committed changes after the snapshot position, validate counts and resume admission. Redis AOF and replicas reduce recovery time but do not guarantee absolute zero loss. Do not bypass Redis by sending uncontrolled traffic to PostgreSQL.
-
-### Cache synchronization
-
-Publish absolute ticket state and monotonically increasing generation, not blind increments. Lua projection consumers reject older generations and apply duplicates idempotently. Preserve newer provisional owners when processing older durable events. On ambiguity reconcile from the primary. Every durable ticket state change increments generation.
-
-| Failure | Solution |
-|---|---|
-| Duplicate booking | Unique request key and request hash |
-| Redis timeout | Retry same identity; recover reservation rather than blindly allocating again |
-| Redis succeeds, DB fails | Fenced ownership-safe release |
-| DB commit succeeds, response lost | Lookup existing booking on primary |
-| Unknown DB commit outcome | Reconcile before releasing |
-| Redis failover loses state | Pause admission, DB conditional update prevents overselling, rebuild |
-| DB primary failure | Synchronous replication within failure model; fenced promotion |
-| Kafka unavailable | Retain outbox/WAL, retry CDC and monitor disk pressure |
-| Duplicate Kafka events | Consumer inbox and conditional state transitions |
-| Payment API timeout | Keep pending and reconcile |
-| Payment succeeds before crash | Verified webhook or reconciliation confirms booking |
-| Payment succeeds after cancellation | Durable refund intent and idempotent refund |
-| Duplicate failure callback | Conditional cancellation prevents duplicate release |
-| Notification failure | Retry with backoff and dead-letter queue |
-| Bucket exhaustion | Bounded fallback and category-aware admission |
-| Admission overload | Backpressure and jittered polling |
-
-## 10. Kafka and asynchronous workflows
+### Redis–PostgreSQL dual write and booking server crash
 
 ```mermaid
 flowchart TD
- D[(Booking and outbox transaction)] --> C[Debezium CDC]
- C --> K[(Kafka)]
- K -->|BookingAllocated| P[Payment worker]
- P --> G[Payment gateway]
- G --> H[Verified outcome handler]
- H --> D
- K -->|TicketStateChanged| R[Redis projection]
- K -->|BookingConfirmed or Cancelled| N[Notification worker]
- K -->|RefundRequested| F[Refund worker]
- F --> G
+ A[Allocation removed from Redis] --> B{Booking outcome}
+ B -->|Committed| C[Remove processing metadata]
+ B -->|Confirmed rollback| D[Return eligible IDs once]
+ B -->|Crash or unknown| E[Recovery worker checks SQL]
+ E -->|Sold| C
+ E -->|Available and eligible| D
+ E -->|Uncertain| F[Reconcile before final response]
 ```
 
-| Event | Consumer | Partition key |
-|---|---|---|
-| BookingAllocated | Payment worker | booking_id |
-| BookingConfirmed | Notification worker | booking_id |
-| BookingCancelled | Notification/recovery | booking_id |
-| TicketStateChanged | Redis projection | ticket_id |
-| RefundRequested | Refund worker | booking_id |
-| RefundCompleted | Notification worker | booking_id |
+- Redis allocation and SQL commit are not one transaction.
+  - If SQL fails definitively, immediately compensate; do not wait for TTL.
+  - A crashed server cannot compensate itself, so another worker detects failure or uses a bounded allocation timeout.
+  - Track allocations in a processing sorted set with expiry scores and ownership metadata; Redis SET members do not have individual TTLs.
+  - An illustrative 200 ms timeout and 50 ms sweep interval were discussed, not validated.
 
-Include event ID, schema version, correlation ID and timestamp. Kafka ordering is per partition, not across topics. CDC is at-least-once in this design. Commit consumer offsets after durable processing; database-only effects and inbox records commit together. External calls require stable provider idempotency keys and reconciliation, not just an inbox record.
+- Before returning IDs, check authoritative database status.
+  - Sold IDs are discarded.
+  - Unknown commit outcomes require reconciliation.
+  - A slow original server can race with a replacement after recovery; conditional SQL updates prevent both from selling the same ID.
+  - We accept occasional redundant attempts rather than enforce strict fencing on individual allocations.
+  - Recovery must be idempotent and must not reinsert sold IDs indefinitely.
+  - Allocation metadata and generation checks protect against stale compensation; a read of AVAILABLE alone is not an atomic guarantee against a later commit.
 
-Payment worker persists an intent, calls provider outside the transaction, then stores the session reference. Customer completes authentication through the provider. Reconcile pending payments periodically. On expiry, cancel or verify provider intent before releasing when possible; refund any late captured payment for a released ticket. Persist refund intent and retry until terminal outcome is verified.
+### Redis primary crash and rebuild
 
-## 11. Operational readiness and testing
+```mermaid
+flowchart TD
+ F[Redis failure] --> P[Pause admission and allocation]
+ P --> D[Drain or safely cancel SQL transactions]
+ D --> R[Recover Redis primary]
+ R --> Q[Read AVAILABLE tickets from PostgreSQL]
+ Q --> G[Build fresh inventory generation]
+ G --> B[Reset permit budget]
+ B --> S{Deadline still open?}
+ S -->|Yes| A[Resume admission]
+ S -->|No| X[Close sale]
+```
 
-- Pre-sale: verify 10,000 unique tickets and category totals, bucket distribution, Redis preload, database replication, CDC/Kafka readiness and provider limits.
-- Monitor edge request rate, queue depth, admission rate, allocation p50/p95/p99, Redis script latency, shard skew, DB commit latency, locks, connection pools, WAL lag, Kafka lag, payment age and refund backlog.
-- Security: TLS, authenticated APIs, signed admission tokens, server-side pricing, least privilege, webhook verification and no card data in logs.
-- Load test seven million simulated arrivals at the edge; independently test admitted traffic and durable allocation throughput. Include category skew, abandoned admissions and retries.
-- Inject crashes before/after Redis reservation, DB commit, Kafka publication and payment capture. Test failover, delayed writes, duplicate webhooks and out-of-order events.
-- Acceptance: 10,000 durable allocations within three seconds under stated healthy-load assumptions; zero duplicate active owners; no acknowledged allocation loss within configured failure model; inventory reconciles after faults.
+- Pause admission, open circuit breakers, stop new allocations, drain or safely cancel in-flight SQL transactions, and resolve uncertain commits.
+  - Never discard a committed purchase.
+  - Promote a healthy Redis replica or replace the primary, query PostgreSQL for all AVAILABLE tickets, and bulk load fresh category sets.
+  - Use a new inventory generation so delayed old compensation cannot mutate the rebuilt sets.
+  - Reset permit budgets and resume only if the deadline permits.
+  - A consistent drain barrier is required; if it cannot be established, keep admission paused or explicitly accept stale allocation retries.
 
-Inventory invariant: AVAILABLE + RESERVED + SOLD equals pre-created inventory per category. Redis provisional claims are not additional inventory. Track provisional claims, durable reservations and completed sales separately.
+- Illustrative rebuild of 6,000 IDs: query 5–30 ms, transfer/group 5–20 ms, bulk load 5–30 ms, publish 1–5 ms = 16–85 ms, excluding detection, failover and draining.
+  - Failure detection, failover and draining can exceed three seconds.
 
-## 12. Trade-offs and alternatives
+### PostgreSQL durability and replica failure
 
-| Decision | Benefit | Cost |
-|---|---|---|
-| Waiting room | Protects backend | Queue fairness and edge capacity |
-| Individual ticket IDs | Removes shared counter contention | More ownership metadata |
-| Redis-first allocation | Fast selection and rejection | Cross-store recovery complexity |
-| Bucketing | Distributes hot keys | Routing and uneven utilization |
-| PostgreSQL authority | Strong durable ownership | Commit remains on critical path |
-| Async payment | Short allocation path | Temporary reservations |
-| Outbox + CDC | Avoids dual-write gap | WAL retention and duplicate events |
-| Keyset pagination | Efficient history reads | No direct arbitrary page jump |
+```mermaid
+flowchart TD
+ B[Booking transaction] --> P[(Primary: durable WAL)]
+ P --> R1[(Replica 1: durable WAL)]
+ P --> R2[(Replica 2: durable WAL)]
+ R1 --> A[Required ACK policy]
+ R2 --> A
+ A --> C[Confirm commit to booking service]
+ P -.-> H[HA controller: degraded policy if eligible]
+```
 
-A simpler alternative is admission control plus PostgreSQL-only individual ticket allocation using `FOR UPDATE SKIP LOCKED`. At 3,334 successful allocations/s this may be sufficient on suitable hardware. Redis-first is our selected design for early rejection and predictable selection latency, but comparative load testing should justify its additional complexity.
+Normal configuration:
 
-## 13. Final technology stack and conclusion
+```ini
+synchronous_standby_names = 'ANY 2 (replica1, replica2)'
+synchronous_commit = on
+```
 
-Java/Spring Boot, L7 gateway and load balancer, distributed waiting room, Redis Cluster/Lua, PostgreSQL READ COMMITTED with synchronous standby, Debezium CDC, Kafka, external payment provider, Prometheus/Grafana and k6 or Gatling.
+- Primary and both replicas durably flush WAL before successful commit acknowledgement.
+  - Replica apply may lag; use the primary for authoritative reads.
+  - If one replica fails, an HA controller may explicitly reduce the requirement to `ANY 1 (replica1, replica2)` after verifying the surviving replica is eligible.
+  - This preserves two durable copies, but reduces failure tolerance.
+  - Never silently fall back to zero synchronous replicas.
+  - When the failed replica returns, replay retained/archived WAL or rebuild from a base backup, then restore the normal policy after catch-up.
+  - Alternative: three replicas with ANY 2, avoiding a policy change on one replica failure at higher cost.
 
-The architecture evolved by solving one bottleneck at a time: database correctness, server capacity, uncontrolled traffic, hot inventory rows, Redis atomicity, hot keys, durable cross-store consistency, payment recovery and asynchronous event delivery. Fast selection is separated from durable ownership and payment settlement.
+- Pending: split-brain prevention and safe promotion. Synchronous replication alone does not prevent two writable primaries.
+  - A safe HA design must fence the old primary, choose an eligible up-to-date standby, and coordinate promotion.
+  - Until this is designed and tested, zero acknowledged-loss and zero oversell across database failover are conditional, not guaranteed.
 
-This is a design proposal, not a deployed implementation. Bucket counts, batch sizes, server capacities and timeout policies are illustrative. No performance benchmarks have been run. GitHub renders the Mermaid diagrams in this README; the incremental design history can support the virtual review walkthrough.
+### Concurrent idempotency
+
+```mermaid
+sequenceDiagram
+ participant A as Server A
+ participant B as Server B
+ participant D as PostgreSQL
+ A->>D: Insert user + request key
+ B->>D: Insert same key (waits)
+ A->>D: Debit, sell, commit
+ D-->>A: Success
+ D-->>B: Unique conflict
+ B->>D: Fetch original booking
+ Note over B: Return unused Redis allocation safely
+```
+
+- Two servers may allocate different IDs for the same user/key.
+  - The unique index serializes competing booking inserts.
+  - The loser waits for the winner's outcome; if committed, return the original booking and compensate unused allocation.
+  - If rolled back, the other may proceed.
+  - Validate identical request parameters.
+  - If Redis allocation fails, check for an existing successful booking before returning sold out; a retry may already have committed.
+  - The same transaction protects wallet debit.
+  - Persisting definitive rejected responses across retries is not yet designed; the unique booking constraint guarantees at most one successful booking.
+
+### CDC, Kafka and notification failures
+
+```mermaid
+sequenceDiagram
+ participant D as SQL outbox
+ participant C as Debezium
+ participant K as Kafka
+ participant N as Notification consumer
+ D->>C: Committed event
+ C->>K: Publish event ID
+ Note over C: Crash before offset saved
+ C->>K: Replay same event ID
+ K->>N: Event delivery
+ N->>N: Deduplicate by event ID
+ Note over N: External provider idempotency required
+```
+
+- The outbox row commits with the booking, so a Kafka outage cannot leave a committed booking without a stored event.
+  - Debezium may publish twice if it crashes after Kafka persistence but before source offset persistence.
+  - Use stable event IDs (booking ID is sufficient only for one action per booking).
+  - Consumer inserts `(consumer_name,event_id)` into processed_events and performs local business writes in the same transaction; commit Kafka offset afterward.
+  - Duplicate events skip local work.
+  - Kafka outage delays notifications but not booking success, until outbox/WAL retention or disk pressure becomes a concern.
+  - Monitor lag and storage, retry with backoff; dead-letter handling and retention policies need implementation.
+
+- External email/SMS calls cannot participate in the local SQL transaction.
+  - Strict duplicate notification prevention requires provider idempotency or reconciliation; otherwise delivery is at least once with possible duplicates.
+
+### Edge case checklist
+
+| Scenario | Handling / status |
+|---|---|
+| Insufficient wallet | Roll back all writes; compensate allocation |
+| Multi-ticket partial update | Roll back entire transaction |
+| Duplicate HTTP request | Unique user/key; return original success |
+| Same key, different payload | Reject conflict |
+| Lost commit ACK | Query durable booking status; never blindly debit again |
+| Redis stale ticket | Conditional SQL update rejects; discard sold ID |
+| Gateway crash | Unused token lease expires; capacity temporarily lost |
+| Waiting room crash | Queue lost; dedup expiry allows rejoin (accepted) |
+| Admission timeout | Idempotent permit recovery; bounded over-admission |
+| Redis outage | Pause, drain, rebuild from SQL |
+| Replica outage | Controlled degraded synchronous policy |
+| Primary network partition | Pending split-brain protection |
+| Kafka/CDC outage | Durable outbox; delayed notifications |
+| Duplicate Kafka event | Consumer idempotency; provider caveat |
+| Category demand imbalance | Category-specific permits and redistribution; cannot force demand |
+| Sale deadline reached | Stop new admissions; resolve in-flight outcomes |
+| All tickets sold | Durable confirmation required; propagation design pending |
+
+- Sold-out synchronization was raised but not finalized.
+  - A possible next refinement is an authoritative per-category terminal status, broadcast invalidation and periodic refresh of local gateway/waiting-room caches.
+  - Never infer permanent sold-out solely from an empty Redis set while allocations are in flight.
+  - We have not selected a propagation mechanism yet.
+
+## 9. Final performance calculation
+
+### Per-request latency (illustrative, excluding queueing)
+
+| Layer | ms |
+|---|---:|
+| Load balancer | 1 |
+| Gateway JWT and rate limiter | 2 |
+| Waiting room and dedup | 3 |
+| Admission controller | 2 |
+| Booking service | 2 |
+| Redis allocation | 1 |
+| PostgreSQL execution | 8 |
+| Primary WAL flush | 1 |
+| Parallel synchronous replica ACKs (slower replica) | 4 |
+| Response | 3 |
+| Total | 27 |
+
+- Database transaction estimate = 13 ms.
+  - Replica acknowledgements are parallel, not additive.
+  - These are assumed service times; p99, queueing, connection acquisition, internet latency and retries must be measured.
+
+### Redis capacity
+
+- At 30,000 allocation scripts/s per shard: 10,000 / 30,000 = 333 ms on one shard.
+  - If categories are on independent shards, PUBLIC = 167 ms, VIP = 100 ms, VVIP = 67 ms; parallel maximum = 167 ms.
+  - These are aggregate service times at assumed saturation, not guaranteed latency.
+
+### PostgreSQL capacity
+
+- For one ticket per booking, five logical row modifications: booking insert, wallet update, ticket update, ledger insert, outbox insert.
+  - Total 50,000 row modifications; at 5,000 TPS = 25,000 logical modifications/s.
+  - Physical I/O and WAL are additional.
+  - With multi-ticket bookings, ticket updates increase per transaction.
+
+- Little's Law: average concurrency = throughput × mean transaction latency = 5,000 × 0.013 = 65.
+  - An initial aggregate pool of 100–150 connections is a tuning hypothesis, not a capacity guarantee.
+  - CPU, RAM, IOPS, WAL bandwidth and actual pool sizing remain unvalidated.
+
+### End-to-end pipeline
+
+```mermaid
+flowchart LR
+ A[Admission] --> R[Redis allocation] --> D[SQL commit] --> U[Response]
+ D -.-> N[Async notification]
+ A -.-> P[Stages overlap across bookings]
+ R -.-> P
+ D -.-> P
+```
+
+The stages run concurrently across bookings. Assume PostgreSQL is the bottleneck and allow 190 ms for pipeline startup and drain:
+
+`T = 10,000 / (attempt TPS × successful fraction) + 0.19 seconds`
+
+| Attempt TPS | Failure fraction | Estimated completion |
+|---:|---:|---:|
+| 2,000 | 0% | 5.19 s |
+| 3,000 | 0% | 3.52 s |
+| 4,000 | 0% | 2.69 s |
+| 5,000 | 0% | 2.19 s |
+| 5,000 | 5% | 2.30 s |
+| 5,000 | 10% | 2.41 s |
+| 6,000 | 0% | 1.86 s |
+| 10,000 | 0% | 1.19 s |
+
+- At 5,000 TPS with no failures, deadline buffer = 0.81 s.
+  - With 5% failures, buffer ≈ 0.70 s.
+  - To fit 3 seconds with 190 ms overhead requires at least 3,559 successful bookings/s (rounding up).
+  - The model assumes enough replacement users, no category starvation and stable capacity; unsuccessful attempts are simplified as consuming equal capacity.
+  - It excludes infrastructure failures and notification delivery.
+
+At 5,000 attempt TPS and a 0–10% failure rate, the model gives 2.19–2.41 seconds. Both the throughput and the 190 ms overhead need measurement.
